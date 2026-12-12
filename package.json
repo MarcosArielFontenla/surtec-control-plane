@@ -45,7 +45,8 @@
     "overrides": {
       "source-map-js": "1.2.2",
       "shell-quote": "1.11.0",
-      "ajv>fast-uri": "3.1.9"
+      "ajv>fast-uri": "3.1.9",
+      "jsdom>ws": "8.23.0"
     }
   },
   "dependencies": {
