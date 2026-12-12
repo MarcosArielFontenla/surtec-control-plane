@@ -8,7 +8,7 @@ import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
-import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Locator, type Page, type Request, type Route } from "playwright";
 import { parse, stringify } from "yaml";
 import { hash as harnessHash, loadHarnessSource, readContained, safeRelative } from "../lib/harness/source";
 import type { HarnessResponse, ManualIssueCreateInput, WorkflowDetail, WorkflowPreview } from "../dashboard/src/ui/api";
@@ -925,16 +925,19 @@ async function workflowCampaign(input: { page: Page; apiUrl: string; dashboardUr
     }
     return panel;
   };
-  const approve = async (issue: WorkIssue, facts: WorkflowDetail) => {
-    const decision = facts.decisions.find((entry) => entry.id === facts.workflow.pending_decision_id)!;
-    assert.ok(decision && decision.status === "pending"); input.stage(`T013 ${facts.workflow.template_id}: ${decision.kind} human gate`);
-    const panel = await refresh(issue, facts);
+  const acknowledgeDecision = async (panel: Locator, issue: WorkIssue, decision: WorkflowDetail["decisions"][number]) => {
     await panel.getByLabel("Motivo de la decisión").fill("Reviewed the exact synthetic evidence and current bindings");
     await panel.getByLabel("Revisé esta decisión y sus bindings actuales", { exact: true }).check();
     if (decision.kind === "candidate-acceptance") {
       assert.equal(await panel.getByRole("button", { name: "Aprobar decisión exacta", exact: true }).isDisabled(), true, "acceptance requires every criterion");
       for (const criterion of (await lineage(issue.id)).issue.acceptance_criteria) await panel.getByLabel(criterion, { exact: true }).check();
     }
+  };
+  const approve = async (issue: WorkIssue, facts: WorkflowDetail) => {
+    const decision = facts.decisions.find((entry) => entry.id === facts.workflow.pending_decision_id)!;
+    assert.ok(decision && decision.status === "pending"); input.stage(`T013 ${facts.workflow.template_id}: ${decision.kind} human gate`);
+    const panel = await refresh(issue, facts);
+    await acknowledgeDecision(panel, issue, decision);
     const response = await observe(`/api/workflows/${facts.workflow.id}/decision`, () => panel.getByRole("button", { name: "Aprobar decisión exacta", exact: true }).click());
     assert.equal(response.status(), 200, await response.text());
     return await response.json() as WorkflowDetail;
@@ -1028,7 +1031,7 @@ async function workflowCampaign(input: { page: Page; apiUrl: string; dashboardUr
     if (input.recoveryOnly) {
       assert.equal(await harnessTreeHash(join(input.projectsRoot, workflowProjectId)), sourceBefore, "focused recovery leaves source checkout/verifier unchanged");
       assert.equal(await harnessTreeHash(join(root, "registry")), policyBefore, "focused recovery cannot change policy");
-      return { records: completed, pendingIssue: issue, pendingId: id, stop, detail, effects: await effectLog() };
+      return { recoveryOnly: true as const, records: completed, pendingIssue: issue, pendingId: id, stop, detail, effects: await effectLog() };
     }
   }
   for (const template of ["analysis", "operations-investigation"] as const) {
@@ -1094,14 +1097,31 @@ async function workflowCampaign(input: { page: Page; apiUrl: string; dashboardUr
   const candidatePath = (writer.envelope.metadata.run as { worktree_path: string }).worktree_path;
   assert.ok(isInside(join(input.projectsRoot, "surtec-worktrees"), candidatePath));
   const changedPath = join(candidatePath, "dashboard/src/workflow.txt"), originalBytes = await readFile(changedPath);
+  input.stage("T3 Phase 6 exact candidate evidence and rejected browser decision");
+  const reviewPanel = await refresh(qualityIssue, facts);
+  const reviewEvidence = reviewPanel.getByRole("region", { name: "Evidencia para la decisión del candidato", exact: true });
+  for (const value of [retainedCandidate.base_revision, retainedCandidate.candidate_revision, retainedCandidate.diff_fingerprint, ...retainedCandidate.changed_paths, ...decision.review_receipt_ids]) {
+    await reviewEvidence.getByText(value, { exact: true }).waitFor();
+  }
+  await reviewEvidence.getByText(/^passed ·/).waitFor();
+  await reviewEvidence.getByRole("button", { name: "Ver diff en la tarea del candidato", exact: true }).waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "candidate decision evidence wraps on mobile");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await acknowledgeDecision(reviewPanel, qualityIssue, decision);
   await writeFile(changedPath, "Synthetic unsealed physical mutation.\n");
   const changedEffects = await input.effects();
-  const changed = await post(`/api/workflows/${qualityId}/decision`, { expected_revision: facts.workflow.revision, expected_issue_revision: decision.expected_issue_revision,
-    decision_id: decision.id, resource_fingerprint: decision.resource_fingerprint, decision: "approve", confirm: true,
-    approval_id: "synthetic-mutated-tree", rationale: "Must not accept an unsealed physical candidate", confirmed_criteria: qualityIssue.acceptance_criteria });
-  assert.equal(changed.status, 409); assert.deepEqual(await input.effects(), changedEffects);
+  const beforeChangedIssue = await lineage(qualityIssue.id);
+  const changed = await observe(`/api/workflows/${qualityId}/decision`, () => reviewPanel.getByRole("button", { name: "Aprobar decisión exacta", exact: true }).click());
+  assert.equal(changed.status(), 409); assert.deepEqual(await input.effects(), changedEffects);
+  assert.deepEqual(await detail(qualityId), facts, "stale browser decision preserves the workflow facts");
+  assert.deepEqual(await lineage(qualityIssue.id), beforeChangedIssue, "stale browser decision preserves the issue facts");
+  await reviewPanel.getByRole("alert").filter({ hasText: "No se confirmó la decisión del candidato" }).waitFor();
+  assert.equal(await reviewPanel.getByLabel("Motivo de la decisión").inputValue(), "");
+  assert.equal(await reviewPanel.getByLabel("Motivo de la decisión").isDisabled(), true);
   await writeFile(changedPath, originalBytes); facts = await approve(qualityIssue, await detail(qualityId));
   assert.equal((await lineage(trivial.id)).issue.status, "done"); await verify(facts, ["review", "qa"]);
+  completed.push(facts);
 
   for (const scenario of ["correction", "repeat-correction"]) {
     const issue = await create(scenario, scenario, true), id = await start(issue, "implementation", true);
@@ -1180,7 +1200,8 @@ async function workflowCampaign(input: { page: Page; apiUrl: string; dashboardUr
   // All owners are at durable gates. Observe their independent final views
   // together, preserving input order and propagating any failed read.
   const records = await Promise.all(completed.map((record) => detail(record.workflow.id)));
-  return { records, pendingIssue, pendingId, stop, detail, effects: await effectLog() };
+  return { recoveryOnly: false as const, records, pendingIssue, pendingId, openAccepted: () => open(qualityIssue), acceptedId: qualityId,
+    acceptedCommit: retainedCandidate.candidate_revision, expectedDecisionConflict: changed, stop, detail, effects: await effectLog() };
 }
 
 async function main(): Promise<void> {
@@ -1340,13 +1361,18 @@ async function main(): Promise<void> {
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     reads = trackBrowserApiReads(page.context());
-    const browserErrors: string[] = [];
-    const browserHttpErrors: string[] = [];
+    const browserErrors: Array<{ text: string; resourceUrl?: string; consoleText?: string }> = [];
+    const browserHttpErrors: Array<{ text: string; request: Request; status: number }> = [];
     const mutatingSessionHeaders: string[] = [];
-    page.on("pageerror", (error) => browserErrors.push(error.message));
-    page.on("console", (message) => { if (message.type() === "error") browserErrors.push(`${message.text()} (${message.location().url || "unknown source"})`); });
+    page.on("pageerror", (error) => browserErrors.push({ text: error.message }));
+    page.on("console", (message) => {
+      if (message.type() !== "error") return;
+      const resourceUrl = message.location().url, consoleText = message.text();
+      browserErrors.push({ text: `${consoleText} (${resourceUrl || "unknown source"})`, resourceUrl, consoleText });
+    });
     page.on("response", (response) => {
-      if (response.status() >= 400) browserHttpErrors.push(`${response.status()} ${response.request().method()} ${new URL(response.url()).pathname}`);
+      const status = response.status(), request = response.request();
+      if (status >= 400) browserHttpErrors.push({ text: `${status} ${request.method()} ${new URL(response.url()).pathname}`, request, status });
     });
     page.on("request", (request) => {
       const url = new URL(request.url());
@@ -2116,7 +2142,7 @@ async function main(): Promise<void> {
     await objectiveCard("Synthetic paused objective").waitFor();
     await objectiveCard("Synthetic achieved objective").waitFor();
     await objectiveCard("Synthetic active objective").getByText(`Proyectos: ${profileClientId}`, { exact: true }).waitFor();
-    assert.ok(browserErrors.length === 0 && browserHttpErrors.length === 0, `browser has no console, page, or HTTP errors (${[...browserErrors, ...browserHttpErrors].join(" | ")})`);
+    assert.ok(browserErrors.length === 0 && browserHttpErrors.length === 0, `browser has no console, page, or HTTP errors (${[...browserErrors, ...browserHttpErrors].map(({ text }) => text).join(" | ")})`);
 
     stage = "Phase M real API/browser read-only inventory, Doctor and explicit observation refresh";
     const harnessProjectRoot = join(projectsRoot, profileProjectId);
@@ -2246,6 +2272,12 @@ async function main(): Promise<void> {
     await objectiveCard("Synthetic active objective").getByText(`Proyectos: ${profileClientId}`, { exact: true }).waitFor();
     await page.getByRole("button", { name: "Issues", exact: true }).click();
     await page.locator(".work-issue-card").filter({ hasText: "Synthetic local issue proposal" }).getByText("done", { exact: true }).waitFor();
+    assert.ok(!workflows.recoveryOnly, "the complete workflow campaign returns the accepted candidate");
+    const acceptedPanel = await workflows.openAccepted();
+    await acceptedPanel.getByLabel("Workflow registrado").selectOption(workflows.acceptedId);
+    await acceptedPanel.getByText(/^Aceptado localmente ·/).filter({ hasText: workflows.acceptedCommit }).waitFor();
+    assert.equal(await acceptedPanel.getByRole("button", { name: "Aprobar decisión exacta", exact: true }).count(), 0);
+    await settleWorkflowPanels(page, () => reads!.drain(30_000));
     const restartedLineage = await readApiJson<import("../lib/issues/types").IssueLineage>(`${apiUrl}/api/work-issues/${issueCreateBody.issue.id}`);
     await assertOriginalReplay(restartedLineage.issue, restartedSession.token);
     assert.deepEqual(restartedLineage.candidates, doneLineage.candidates, "immutable candidate survives API restart unchanged");
@@ -2284,7 +2316,17 @@ async function main(): Promise<void> {
     await page.getByRole("region", { name: `Workflow de ${workflows.pendingIssue.title}`, exact: true }).getByText(/^plan-approval ·/).waitFor();
     assert.equal(restartedPending.stages.length, 1, "restart at Planner gate cannot admit an engineer");
     await workflows.stop(workflows.pendingIssue, restartedPending);
-    assert.ok(browserErrors.length === 0 && browserHttpErrors.length === 0, `browser remains free of errors after API restart (${[...browserErrors, ...browserHttpErrors].join(" | ")})`);
+    const conflict = workflows.expectedDecisionConflict, conflictRequest = conflict.request();
+    assert.equal(conflict.status(), 409);
+    assert.equal(conflictRequest.method(), "POST");
+    assert.equal(new URL(conflict.url()).pathname, `/api/workflows/${workflows.acceptedId}/decision`);
+    const conflictIndex = browserHttpErrors.findIndex((entry) => entry.request === conflictRequest && entry.status === 409);
+    assert.notEqual(conflictIndex, -1, "the expected browser conflict is associated with the exact rejected request");
+    const consoleConflictIndex = browserErrors.findIndex((entry) => entry.resourceUrl === conflict.url()
+      && entry.consoleText === "Failed to load resource: the server responded with a status of 409 (Conflict)");
+    const unexpectedErrors = [...browserErrors.filter((_, index) => index !== consoleConflictIndex),
+      ...browserHttpErrors.filter((_, index) => index !== conflictIndex)].map(({ text }) => text);
+    assert.deepEqual(unexpectedErrors, [], "all browser errors except the exact expected candidate decision conflict must fail the smoke");
 
     stage = "verify immediate browser evidence consistency after local acceptance";
     assert.equal(reviewLineageStale, false, "after acceptance the open lineage must refresh; it must not retain a missing-human-review gap while the issue is done");

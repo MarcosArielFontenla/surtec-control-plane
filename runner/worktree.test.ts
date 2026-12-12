@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync,
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWorktree, commitAndDiff, inspectCandidateTree, listManagedWorktrees, pushBranch, removeWorktree } from "./worktree";
+import { createWorktree, commitAndDiff, inspectCandidateTree, listManagedWorktrees, managedWorktreeIdentity, pushBranch, removeWorktree } from "./worktree";
 import { createTestingEvidence, sealTestingEvidence, evidenceHash } from "../lib/context/testing-evidence";
 import type { TaskRecord } from "../lib/state/types";
 import type { WorkflowCandidateBinding } from "../lib/workflows/types";
@@ -274,5 +274,25 @@ describe("removeWorktree", () => {
   it("refuses unmanaged branch names", () => {
     expect(() => removeWorktree(repo, join(dir, "surtec-worktrees", "x"), "main"))
       .toThrow("valid managed agent branch");
+  });
+});
+
+describe("Windows worktree ownership", () => {
+  it("preserves a differently registered branch at the expected path", () => {
+    const expected = managedWorktreeIdentity(repo, "STK-isolation", "engineer");
+    const foreign = "agent/foreign-fixture";
+    const result = spawnSync("git", ["-C", repo, "worktree", "add", "-b", foreign, expected.worktreePath], { encoding: "utf8" });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const path = join(expected.worktreePath, "README.md");
+    writeFileSync(path, "foreign fixture sentinel\n");
+    const before = listManagedWorktrees(repo);
+    expect(before).toHaveLength(1);
+    expect(before[0]?.branch).toBe(foreign);
+
+    expect(() => createWorktree(repo, "STK-isolation", "engineer")).toThrow("identity conflicts");
+    expect(() => removeWorktree(repo, expected.worktreePath, expected.branch)).toThrow("branch does not match");
+    expect(readFileSync(path, "utf8")).toBe("foreign fixture sentinel\n");
+    expect(listManagedWorktrees(repo)).toEqual(before);
   });
 });

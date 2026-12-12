@@ -442,6 +442,23 @@ describe("CodexAppServerClient", () => {
       .rejects.toThrow("malformed JSONL");
   });
 
+  it("rejects a process startup error without exposing native details or starting a turn", async () => {
+    const server = new FakeAppServer((message, current) => {
+      if (message.method === "initialize") {
+        const failure = Object.assign(new Error("synthetic private executable path"), { code: "ENOENT" });
+        queueMicrotask(() => current.emit("error", failure));
+      }
+    });
+    const events: AgentEvent[] = [];
+    const run = new CodexAppServerClient(server).run(input(), (event) => { events.push(event); }, new AbortController().signal);
+
+    await expect(run).rejects.toBeInstanceOf(CodexProtocolError);
+    await expect(run).rejects.toHaveProperty("message", "Codex App Server process failed");
+    expect(server.received.map(({ method }) => method)).toEqual(["initialize"]);
+    expect(events).toEqual([]);
+    expect(server.killed).toBe(true);
+  });
+
   it("reports an unexpected process exit", async () => {
     const server = new FakeAppServer((message, current) => {
       if (message.method === "initialize") current.send({ id: message.id, result: {} });

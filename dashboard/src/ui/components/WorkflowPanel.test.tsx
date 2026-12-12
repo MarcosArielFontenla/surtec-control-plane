@@ -65,6 +65,17 @@ function detail(kind: "plan-approval" | "proposal-acknowledgement" | "candidate-
 function retain(value = detail(), facts = lineage()) {
   vi.mocked(api.getWorkflows).mockResolvedValue({ workflows: [value.workflow] }); vi.spyOn(api, "getWorkflow").mockResolvedValue(value); vi.mocked(api.getWorkIssue).mockResolvedValue(facts);
 }
+function candidateFacts(invalidated = false) {
+  const value = detail("candidate-acceptance"), facts = lineage();
+  facts.issue = { ...issue, status: "ready-for-review", candidate_ids: ["C-1"] };
+  const candidate = { candidate_id: "C-1", issue_id: "I-1", task_id: "T-write", execution_id: "R-write", repository_id: "alpha", base_revision: "b".repeat(40), candidate_revision: "c".repeat(40), diff_fingerprint: hash, changed_paths: ["src/change.ts"], scope_revision: 1, content_fingerprint: hash, testing_evidence_fingerprint: hash };
+  facts.candidates = [{ schema_version: 1, id: candidate.candidate_id, issue_id: candidate.issue_id, task_id: candidate.task_id,
+    execution_id: candidate.execution_id, repository_id: candidate.repository_id, base_revision: candidate.base_revision, candidate_revision: candidate.candidate_revision,
+    diff_fingerprint: candidate.diff_fingerprint, changed_paths: candidate.changed_paths, scope_revision: candidate.scope_revision, created_at: at, invalidated_at: invalidated ? at : null }];
+  value.workflow.candidate = candidate;
+  value.decisions[0]!.candidate_id = candidate.candidate_id;
+  return { value, facts, candidate };
+}
 async function openPreview() { const button = await screen.findByRole("button", { name: "Previsualizar workflow" }); await waitFor(() => expect(button).not.toBeDisabled()); fireEvent.click(button); await screen.findByRole("region", { name: "Preview de workflow" }); }
 async function acknowledge() { fireEvent.change(await screen.findByLabelText("Motivo de la decisión"), { target: { value: "Reviewed this exact synthetic evidence" } }); fireEvent.click(screen.getByRole("checkbox", { name: "Revisé esta decisión y sus bindings actuales" })); }
 
@@ -335,16 +346,80 @@ describe("WorkflowPanel", () => {
     expect(await screen.findByRole("button", { name: "Detener workflow" })).toBeDisabled(); expect(api.controlWorkflow).not.toHaveBeenCalled();
   });
   it.each([false, true])("accepts only the current candidate with every criterion confirmed; invalidated=%s", async (invalidated) => {
-    const value = detail("candidate-acceptance"), facts = lineage();
-    facts.issue = { ...issue, status: "ready-for-review", candidate_ids: ["C-1"] };
-    facts.candidates = [{ schema_version: 1, id: "C-1", issue_id: "I-1", task_id: "T-write", execution_id: "R-write", repository_id: "alpha", base_revision: "b".repeat(40), candidate_revision: "c".repeat(40), diff_fingerprint: hash, changed_paths: ["src/change.ts"], scope_revision: 1, created_at: at, invalidated_at: invalidated ? at : null }];
-    value.workflow.candidate = { candidate_id: "C-1", issue_id: "I-1", task_id: "T-write", execution_id: "R-write", repository_id: "alpha", base_revision: "b".repeat(40), candidate_revision: "c".repeat(40), diff_fingerprint: hash, changed_paths: ["src/change.ts"], scope_revision: 1, content_fingerprint: hash, testing_evidence_fingerprint: hash };
-    value.decisions[0]!.candidate_id = "C-1"; retain(value, facts); render(<WorkflowPanel issue={facts.issue} onChanged={async () => {}} />);
+    const { value, facts } = candidateFacts(invalidated);
+    retain(value, facts); render(<WorkflowPanel issue={facts.issue} onChanged={async () => {}} />);
     await acknowledge(); const approve = screen.getByRole("button", { name: "Aprobar decisión exacta" }); expect(approve).toBeDisabled();
     const criterion = screen.getByRole("checkbox", { name: "Evidence retained" });
     if (invalidated) { expect(criterion).toBeDisabled(); expect(screen.getByText(/Invalidado, reemplazado/)).toBeInTheDocument(); }
     else { fireEvent.click(criterion); expect(approve).not.toBeDisabled(); fireEvent.click(approve); await waitFor(() => expect(api.decideWorkflow).toHaveBeenCalledWith("W-1", expect.objectContaining({ confirmed_criteria: ["Evidence retained"], decision_id: "D-1", resource_fingerprint: hash }))); }
     if (invalidated) expect(api.decideWorkflow).not.toHaveBeenCalled();
+  });
+  it("shows the exact candidate and current review evidence beside the decision", async () => {
+    const { value, facts, candidate } = candidateFacts();
+    const review = { schema_version: 1 as const, id: "Review-current", workflow_id: "W-1", stage_id: "S-review", task_id: "T-review",
+      execution_id: "R-review", role_id: "reviewer" as const, agent_id: "reality-checker", issue_id: "I-1", scope_revision: 1,
+      candidate, grant_id: "G-1", authority_revision: 1, context_fingerprint: hash, review_policy_fingerprint: hash,
+      output_fingerprint: hash, verdict: "approve" as const, findings: [], created_at: at, fingerprint: hash };
+    value.review_receipts = [review, { ...review, id: "Review-old", candidate: { ...candidate, candidate_revision: "d".repeat(40) } }];
+    value.decisions[0]!.review_receipt_ids = ["Review-current", "Review-old"];
+    facts.tasks = [{
+      task: {
+        envelope: { id: candidate.task_id, project: candidate.repository_id, source: "issue", task_type: "implementation", agent: "backend-engineer",
+          title: "Synthetic candidate writer", instructions: "Edit only the synthetic change", repo_path: "synthetic", branch: "main",
+          sandbox: "workspace-write", expected_outputs: ["Synthetic change"], requires_human_approval: true, metadata: {} },
+        lifecycle: "finished", outcome: "completed", created_at: at, started_at: at, updated_at: at, finished_at: at, result: null, logs_path: null,
+        testing_evidence: {
+          schema_version: 1, fingerprint: hash, task_id: candidate.task_id, execution_id: candidate.execution_id, project_id: candidate.repository_id,
+          issue_id: candidate.issue_id, issue_revision: 3, scope_revision: candidate.scope_revision, scope_fingerprint: hash, context_fingerprint: hash,
+          mode: "functional", requirements: [], no_refactor_fingerprint: null, policy_fingerprint: hash, implementation: null, observations: [],
+          candidate: { id: candidate.candidate_id, base_revision: candidate.base_revision, candidate_revision: candidate.candidate_revision, diff_fingerprint: hash },
+        },
+      },
+      executions: [],
+    }];
+    facts.evidence = [{ schema_version: 1, id: "E-verify", issue_id: "I-1", task_id: candidate.task_id, execution_id: candidate.execution_id,
+      candidate_id: candidate.candidate_id, candidate_revision: candidate.candidate_revision, diff_fingerprint: hash, testing_evidence_fingerprint: hash,
+      scope_revision: 1, kind: "verification", status: "passed", label: "Synthetic verifier passed", reference: "Synthetic reference", created_at: at }];
+    const onOpenTask = vi.fn();
+    retain(value, facts); render(<WorkflowPanel issue={facts.issue} onChanged={async () => {}} onOpenTask={onOpenTask} />);
+    const evidence = await screen.findByRole("region", { name: "Evidencia para la decisión del candidato" });
+    for (const text of [candidate.base_revision, candidate.candidate_revision, "src/change.ts", "passed · Synthetic verifier passed", "Review-current"]) expect(within(evidence).getByText(text)).toBeInTheDocument();
+    expect(within(evidence).queryByText("Review-old")).not.toBeInTheDocument();
+    expect(within(evidence).getByText(/revisiones de esta decisión sin evidencia/)).toBeInTheDocument();
+    fireEvent.click(within(evidence).getByRole("button", { name: "Ver diff en la tarea del candidato" }));
+    expect(onOpenTask).toHaveBeenCalledWith(candidate.task_id);
+    expect(api.decideWorkflow).not.toHaveBeenCalled();
+  });
+  it("requires an explicit refresh and fresh acknowledgement after a candidate refusal", async () => {
+    const { value, facts } = candidateFacts();
+    retain(value, facts); vi.mocked(api.decideWorkflow).mockRejectedValueOnce(new Error("409 synthetic changed tree"));
+    const onChanged = async () => {};
+    const view = render(<WorkflowPanel issue={facts.issue} onChanged={onChanged} />);
+    await acknowledge(); fireEvent.click(screen.getByRole("checkbox", { name: "Evidence retained" }));
+    fireEvent.click(screen.getByRole("button", { name: "Aprobar decisión exacta" }));
+    await screen.findByText(/No se confirmó la decisión del candidato/);
+    expect(screen.getByLabelText("Motivo de la decisión")).toBeDisabled();
+    view.rerender(<WorkflowPanel issue={facts.issue} refreshKey={1} onChanged={onChanged} />);
+    expect(await screen.findByLabelText("Motivo de la decisión")).toBeDisabled();
+    expect(api.decideWorkflow).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Actualizar workflow" }));
+    expect(await screen.findByLabelText("Motivo de la decisión")).toHaveValue("");
+    const approve = screen.getByRole("button", { name: "Aprobar decisión exacta" });
+    expect(approve).toBeDisabled();
+    await acknowledge(); fireEvent.click(screen.getByRole("checkbox", { name: "Evidence retained" }));
+    expect(approve).toBeEnabled();
+    expect(api.decideWorkflow).toHaveBeenCalledOnce();
+  });
+  it.each(["approved", "rejected"] as const)("shows local delivery only for a matching %s human acceptance", async (status) => {
+    const { value, facts, candidate } = candidateFacts();
+    facts.issue.status = "done";
+    Object.assign(value.workflow, { status: "completed", pending_decision_id: null, current_stage_id: null });
+    Object.assign(value.decisions[0]!, { status, decided_by: "human", decided_at: at });
+    retain(value, facts); render(<WorkflowPanel issue={facts.issue} onChanged={async () => {}} />);
+    await screen.findByText("Sin etapa activa");
+    const accepted = screen.queryByText(/Aceptado localmente/);
+    if (status === "approved") expect(accepted).toHaveTextContent(`${candidate.candidate_revision} · ${at}. Publicación por separado.`);
+    else expect(accepted).toBeNull();
   });
   it("resets current decision and stop acknowledgements after a refresh even at the same revision", async () => {
     retain(); render(<WorkflowPanel issue={issue} onChanged={async () => {}} />); await acknowledge(); fireEvent.click(screen.getByRole("checkbox", { name: /Confirmo detener/ }));

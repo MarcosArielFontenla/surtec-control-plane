@@ -27,6 +27,15 @@ describe("codexAppServerEnvironment", () => {
 });
 
 describe("CodexExecutor with native Node-only terminal producer", () => {
+  it("rejects an already-aborted run without spawning", async () => {
+    const factory = vi.fn(), abort = new AbortController();
+    abort.abort();
+
+    await expect(new CodexExecutor(factory).run({ cwd: "synthetic", developerInstructions: "Synthetic", prompt: "Synthetic",
+      mode: "read-only", outputSchema: {} }, () => {}, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(factory).not.toHaveBeenCalled();
+  });
+
   it("refuses an unknown profile without spawning", () => {
     const factory = vi.fn();
     expect(() => new CodexExecutor(factory).run({ cwd: "synthetic", developerInstructions: "Synthetic", prompt: "Synthetic", mode: "read-only", outputSchema: {},

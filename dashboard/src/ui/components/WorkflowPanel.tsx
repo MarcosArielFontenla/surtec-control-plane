@@ -71,6 +71,47 @@ function Notes({ items }: { items: string[] }) {
   return items.length ? <ul className="detail-list">{items.map((item, index) => <li key={index}>{safe(item)}</li>)}</ul> : <p className="work-issue-note">Sin registros.</p>;
 }
 
+function CandidateDecisionEvidence({ detail, lineage, decision, onOpenTask }: {
+  detail: WorkflowDetail; lineage: IssueLineage; decision: WorkflowDetail["decisions"][number]; onOpenTask?: (id: string) => void;
+}) {
+  const candidate = detail.workflow.candidate;
+  const current = candidate && decision.workflow_id === detail.workflow.id && decision.candidate_id === candidate.candidate_id && currentCandidate(detail, lineage);
+  const writer = current ? lineage.tasks.find(({ task }) => task.envelope.id === candidate.task_id && task.envelope.project === lineage.issue.project_id)?.task : undefined;
+  const testing = writer?.testing_evidence;
+  const verification = current && testing?.fingerprint === candidate.testing_evidence_fingerprint && testing.task_id === candidate.task_id
+    && testing.execution_id === candidate.execution_id && testing.issue_id === candidate.issue_id && testing.scope_revision === candidate.scope_revision
+    && testing.candidate?.id === candidate.candidate_id && testing.candidate.base_revision === candidate.base_revision
+    && testing.candidate.candidate_revision === candidate.candidate_revision && testing.candidate.diff_fingerprint === candidate.diff_fingerprint
+    ? lineage.evidence.find((entry) => entry.kind === "verification" && entry.issue_id === candidate.issue_id && entry.task_id === candidate.task_id
+      && entry.execution_id === candidate.execution_id && entry.scope_revision === candidate.scope_revision && entry.candidate_id === candidate.candidate_id
+      && entry.candidate_revision === candidate.candidate_revision && entry.diff_fingerprint === candidate.diff_fingerprint
+      && entry.testing_evidence_fingerprint === testing.fingerprint)
+    : undefined;
+  const reviews = current ? detail.review_receipts.filter((entry) => decision.review_receipt_ids.includes(entry.id)
+    && entry.workflow_id === detail.workflow.id && entry.issue_id === candidate.issue_id && entry.scope_revision === candidate.scope_revision
+    && entry.candidate.candidate_id === candidate.candidate_id && entry.candidate.task_id === candidate.task_id
+    && entry.candidate.execution_id === candidate.execution_id && entry.candidate.base_revision === candidate.base_revision
+    && entry.candidate.candidate_revision === candidate.candidate_revision && entry.candidate.diff_fingerprint === candidate.diff_fingerprint
+    && entry.candidate.content_fingerprint === candidate.content_fingerprint && entry.candidate.testing_evidence_fingerprint === candidate.testing_evidence_fingerprint) : [];
+  return <section className="workflow-evidence" aria-label="Evidencia para la decisión del candidato">
+    <h5>Evidencia para la decisión del candidato</h5>
+    {current ? <>
+      <dl className="detail-dl workflow-facts">
+        <dt>Base</dt><dd>{safe(candidate.base_revision)}</dd>
+        <dt>Commit candidato</dt><dd>{safe(candidate.candidate_revision)}</dd>
+        <dt>Fingerprint del diff</dt><dd>{safe(candidate.diff_fingerprint)}</dd>
+        <dt>Verificación vinculada</dt><dd>{verification ? `${verification.status} · ${safe(verification.label)}` : "Verificación actual no disponible"}</dd>
+      </dl>
+      <p>Archivos cambiados</p><Notes items={candidate.changed_paths} />
+      {writer && onOpenTask && <button type="button" className="ibtn" onClick={() => onOpenTask(writer.envelope.id)}>Ver diff en la tarea del candidato</button>}
+      <p>Revisiones vinculadas a esta decisión</p>
+      {reviews.map((review) => <div key={review.id}><b>{review.role_id} · {review.verdict}</b><p>{safe(review.id)}</p><Notes items={review.findings.map((finding) => finding.summary)} /></div>)}
+      {(!reviews.length || reviews.length !== decision.review_receipt_ids.length) && <p className="work-issue-note">Hay revisiones de esta decisión sin evidencia actual disponible.</p>}
+    </> : <p className="work-issue-note">El candidato de esta decisión está desactualizado o su evidencia no está disponible.</p>}
+    <p className="work-issue-note">La evidencia histórica queda en el historial. El servidor vuelve a comprobar el árbol Git al decidir.</p>
+  </section>;
+}
+
 function roleBudgetPreview(preview: WorkflowPreview, role: WorkflowRoleId): BudgetPreview | null {
   const entries = preview.budget_previews;
   if (!Array.isArray(entries) || entries.length !== preview.roles.length || entries.length > 6
@@ -179,7 +220,7 @@ function WorkflowEvidence({ detail, lineage, onOpenTask }: { detail: WorkflowDet
       <h4>Intentos y ejecuciones registrados</h4>
       {detail.accounting.length ? detail.accounting.map((entry) => <p key={entry.id}>{entry.task_id} · ejecución {entry.execution_id} · intento {entry.attempt} · etapa {entry.stage_id} · {entry.active_runtime_ms} ms · {entry.observed_tokens} tokens observados · {entry.usage_complete ? "registro completo" : "consumo incompleto; total desconocido"}</p>) : <p>Sin intentos de accounting registrados; no se infiere ejecución ni consumo cero.</p>}
       {detail.admission_intents.map((intent) => <p key={intent.id}>{intent.id} · {intent.status} · {intent.task_id} · {intent.blocked_reason ? safe(intent.blocked_reason) : "sin bloqueo"}</p>)}
-      {detail.events.map((entry) => <p key={entry.id}>r{entry.revision} · {entry.type} · {safe(entry.summary)}</p>)}
+      {detail.events.map((entry) => <p key={entry.id}><time dateTime={entry.at}>{safe(entry.at)}</time> · r{entry.revision} · {entry.type} · {safe(entry.summary)}</p>)}
     </details>
   </>;
 }
@@ -225,6 +266,7 @@ export function WorkflowPanel({ issue, refreshKey = 0, initialWorkflowId, onChan
   const [owners, setOwners] = useState<WorkflowDetail["workflow"][] | null>(null), [selected, setSelected] = useState("");
   const [facts, setFacts] = useState<{ detail: WorkflowDetail; lineage: IssueLineage } | null>(null);
   const [readError, setReadError] = useState<string | null>(null), [actionError, setActionError] = useState<string | null>(null), [busy, setBusy] = useState(false);
+  const [failedCandidateOwner, setFailedCandidateOwner] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<{ key: string; value: WorkflowPreview; at: number } | null>(null), [previewPending, setPreviewPending] = useState(false), [rootConfirmed, setRootConfirmed] = useState("");
   const [ack, setAck] = useState({ key: "", confirmed: false, rationale: "", criteria: [] as string[], stop: false, recover: false });
   const sequence = useRef(0), previews = useRef(0), selection = useRef(initialWorkflowId ?? ""), observedRevision = useRef(issue.revision), onChange = useRef(onChanged);
@@ -235,7 +277,7 @@ export function WorkflowPanel({ issue, refreshKey = 0, initialWorkflowId, onChan
   useEffect(() => {
     const generation = ++sequence.current; previews.current++; observedRevision.current = issue.revision;
     const nextIdentity = JSON.stringify([issue.id, issue.project_id, initialWorkflowId]);
-    if (identity.current !== nextIdentity) { identity.current = nextIdentity; selection.current = initialWorkflowId ?? ""; }
+    if (identity.current !== nextIdentity) { identity.current = nextIdentity; selection.current = initialWorkflowId ?? ""; setFailedCandidateOwner(null); }
     setRoles([]); setAgents({}); setCategories({}); setConsentOptions(null); setConsentError(null); setTemplate("analysis"); setAnalysisRole("portfolio-analyst"); setQa(false); setCorrection(false); setBudget({ ...DEFAULT_BUDGET });
     setOwners(null); setFacts(null); setSelected(""); setReadError(null); setActionError(null); setBusy(false); setPreviewState(null); setPreviewPending(false); setRootConfirmed(""); setAck({ key: "", confirmed: false, rationale: "", criteria: [], stop: false, recover: false });
     getContextRoles(issue.project_id).then((value) => { if (sequence.current === generation) setRoles(value.roles); }).catch(() => { if (sequence.current === generation) setReadError("No se pudieron confirmar los roles actuales; no se habilita una acción."); });
@@ -277,23 +319,28 @@ export function WorkflowPanel({ issue, refreshKey = 0, initialWorkflowId, onChan
   const acknowledgement = ack.key === actionKey ? ack : { key: actionKey, confirmed: false, rationale: "", criteria: [] as string[], stop: false, recover: false };
   const updateAck = (change: Partial<typeof ack>) => setAck((current) => ({ ...(current.key === actionKey ? current : acknowledgement), ...change, key: actionKey }));
   const decision = facts?.detail.decisions.find((entry) => entry.id === facts.detail.workflow.pending_decision_id && entry.status === "pending");
+  const candidateNeedsRefresh = decision?.kind === "candidate-acceptance" && failedCandidateOwner === facts?.detail.workflow.id;
+  const accepted = facts && facts.detail.workflow.status === "completed" && facts.lineage.issue.status === "done" && currentCandidate(facts.detail, facts.lineage)
+    ? facts.detail.decisions.find((entry) => entry.workflow_id === facts.detail.workflow.id && entry.kind === "candidate-acceptance"
+      && entry.status === "approved" && entry.decided_by === "human" && entry.candidate_id === facts.detail.workflow.candidate?.candidate_id && entry.decided_at)
+    : undefined;
   const decisionCurrent = Boolean(facts && decision && facts.detail.workflow.status === "waiting-human" && !facts.detail.workflow.stop_requested_at
-    && facts.detail.workflow.recovery_state === "none" && decision.expected_workflow_revision === facts.detail.workflow.revision && decision.expected_issue_revision === facts.lineage.issue.revision
+    && !candidateNeedsRefresh && facts.detail.workflow.recovery_state === "none" && decision.expected_workflow_revision === facts.detail.workflow.revision && decision.expected_issue_revision === facts.lineage.issue.revision
     && HASH.test(decision.resource_fingerprint) && ["plan-approval", "proposal-acknowledgement", "risk-acknowledgement", "candidate-acceptance"].includes(decision.kind));
   const candidateCurrent = Boolean(facts && currentCandidate(facts.detail, facts.lineage) && decision?.candidate_id === facts.detail.workflow.candidate?.candidate_id);
   const criteriaConfirmed = Boolean(facts && facts.lineage.issue.acceptance_criteria.every((criterion) => acknowledgement.criteria.includes(criterion) && safe(criterion) === criterion));
   const canDecide = !busy && !readError && decisionCurrent && acknowledgement.confirmed && Boolean(acknowledgement.rationale.trim())
     && acknowledgement.rationale === safe(acknowledgement.rationale) && acknowledgement.rationale.length <= 1000;
 
-  async function perform(operation: () => Promise<WorkflowDetail>) {
+  async function perform(operation: () => Promise<WorkflowDetail>, candidateOwner?: string) {
     const generation = sequence.current; invalidate(); setBusy(true); setAck({ key: "", confirmed: false, rationale: "", criteria: [], stop: false, recover: false });
     try { const next = await operation(); if (sequence.current !== generation) return; selection.current = next.workflow.id; await onChange.current(); if (sequence.current === generation) setEpoch((value) => value + 1); }
-    catch { if (sequence.current === generation) { setActionError("No se pudo confirmar el resultado de la acción. Revisá los registros actuales; no se repite automáticamente."); setPreviewState(null); setRootConfirmed(""); setCategories({}); } }
+    catch { if (sequence.current === generation) { if (candidateOwner) setFailedCandidateOwner(candidateOwner); else setActionError("No se pudo confirmar el resultado de la acción. Revisá los registros actuales; no se repite automáticamente."); setPreviewState(null); setRootConfirmed(""); setCategories({}); } }
     finally { if (sequence.current === generation) setBusy(false); }
   }
 
   return <section className="workflow-panel" aria-label={`Workflow de ${issue.title}`}>
-    <div className="work-issues-heading"><div><h4>Workflow gobernado</h4><p>Secuencia finita con gates humanos. Completar o aceptar nunca publica, hace merge ni despliega.</p></div><button type="button" className="ghost-btn" disabled={busy} onClick={() => setEpoch((value) => value + 1)}>Actualizar workflow</button></div>
+    <div className="work-issues-heading"><div><h4>Workflow gobernado</h4><p>Secuencia finita con gates humanos. Completar o aceptar nunca publica, hace merge ni despliega.</p></div><button type="button" className="ghost-btn" disabled={busy} onClick={() => { setFacts(null); setFailedCandidateOwner(null); setEpoch((value) => value + 1); }}>Actualizar workflow</button></div>
     {(readError || actionError) && <p role="alert" className="banner banner--warn">{readError ?? actionError}</p>}
     {owners === null && !readError && <p className="empty-mini">Consultando autoridad y evidencia…</p>}
     {owners && owners.length > 0 && <label className="workflow-field">Workflow registrado<select aria-label="Workflow registrado" value={selected} disabled={busy} onChange={(event) => { selection.current = event.target.value; setFacts(null); invalidate(); setEpoch((value) => value + 1); }}>{owners.map((owner) => <option key={owner.id} value={owner.id}>{LABELS[owner.template_id]} · {owner.status} · {owner.id}</option>)}</select></label>}
@@ -309,10 +356,12 @@ export function WorkflowPanel({ issue, refreshKey = 0, initialWorkflowId, onChan
       <p className="work-issue-note">Esta lectura tiene alcance de proyecto; no demuestra capacidad disponible para este workflow, su etapa o su candidato exactos.</p>
       <div className="workflow-decision">
         <h4>Decisión pendiente</h4><p>{decision ? `${decision.kind} · ${safe(decision.summary)}` : "Sin decisión ejecutable; no se confirma ni recupera automáticamente."}</p>
+        {accepted && <p>Aceptado localmente · {safe(facts.detail.workflow.candidate!.candidate_revision)} · <time dateTime={accepted.decided_at!}>{safe(accepted.decided_at!)}</time>. Publicación por separado.</p>}
+        {candidateNeedsRefresh && <p role="alert" className="banner banner--warn">No se confirmó la decisión del candidato. Actualizá el workflow y volvé a confirmar la evidencia.</p>}
         {decision && <><p className="work-issue-note">{decision.id} · issue r{decision.expected_issue_revision} · workflow r{decision.expected_workflow_revision} · {decision.resource_fingerprint}</p>
           {decision.kind === "plan-approval" && <p>Revisá la propuesta del Planner en las etapas. Aprobar no cambia el plan, los criterios ni el scope del issue.</p>}
           {decision.kind === "risk-acknowledgement" && <p>Reconocer riesgos no omite verificación fallida, hallazgos bloqueantes ni evidencia obsoleta.</p>}
-          {decision.kind === "candidate-acceptance" && <fieldset className="workflow-criteria"><legend>Criterios sobre el candidato exacto</legend>{facts.lineage.issue.acceptance_criteria.map((criterion) => <label key={criterion}><input type="checkbox" checked={acknowledgement.criteria.includes(criterion)} disabled={!decisionCurrent || busy || !candidateCurrent || Boolean(readError)} onChange={(event) => updateAck({ criteria: event.target.checked ? [...acknowledgement.criteria, criterion] : acknowledgement.criteria.filter((item) => item !== criterion) })} />{safe(criterion)}</label>)}</fieldset>}
+          {decision.kind === "candidate-acceptance" && <><CandidateDecisionEvidence detail={facts.detail} lineage={facts.lineage} decision={decision} onOpenTask={onOpenTask} /><fieldset className="workflow-criteria"><legend>Criterios sobre el candidato exacto</legend>{facts.lineage.issue.acceptance_criteria.map((criterion) => <label key={criterion}><input type="checkbox" checked={acknowledgement.criteria.includes(criterion)} disabled={!decisionCurrent || busy || !candidateCurrent || Boolean(readError)} onChange={(event) => updateAck({ criteria: event.target.checked ? [...acknowledgement.criteria, criterion] : acknowledgement.criteria.filter((item) => item !== criterion) })} />{safe(criterion)}</label>)}</fieldset></>}
           <label className="workflow-field">Motivo de la decisión<textarea aria-label="Motivo de la decisión" value={acknowledgement.rationale} disabled={!decisionCurrent || busy || Boolean(readError)} maxLength={1000} onChange={(event) => updateAck({ rationale: event.target.value })} /></label>
           <label className="work-issue-toggle"><input type="checkbox" checked={acknowledgement.confirmed} disabled={!decisionCurrent || busy || Boolean(readError)} onChange={(event) => updateAck({ confirmed: event.target.checked })} />Revisé esta decisión y sus bindings actuales</label>
           {!decisionCurrent && <p className="work-issue-note">Decisión no disponible o desactualizada. Actualizá; no se infiere una autorización.</p>}
@@ -320,8 +369,8 @@ export function WorkflowPanel({ issue, refreshKey = 0, initialWorkflowId, onChan
             if (!canDecide || decision.kind === "candidate-acceptance" && (!candidateCurrent || !criteriaConfirmed)) return;
             void perform(() => decideWorkflow(facts.detail.workflow.id, { expected_revision: facts.detail.workflow.revision, expected_issue_revision: facts.lineage.issue.revision,
               decision_id: decision.id, resource_fingerprint: decision.resource_fingerprint, decision: "approve", rationale: acknowledgement.rationale,
-              ...(decision.kind === "candidate-acceptance" ? { confirmed_criteria: acknowledgement.criteria } : {}) }));
-          }}>Aprobar decisión exacta</button><button type="button" className="ibtn" disabled={!canDecide} onClick={() => void perform(() => decideWorkflow(facts.detail.workflow.id, { expected_revision: facts.detail.workflow.revision, expected_issue_revision: facts.lineage.issue.revision, decision_id: decision.id, resource_fingerprint: decision.resource_fingerprint, decision: "reject", rationale: acknowledgement.rationale }))}>Rechazar decisión exacta</button></div>
+              ...(decision.kind === "candidate-acceptance" ? { confirmed_criteria: acknowledgement.criteria } : {}) }), decision.kind === "candidate-acceptance" ? facts.detail.workflow.id : undefined);
+          }}>Aprobar decisión exacta</button><button type="button" className="ibtn" disabled={!canDecide} onClick={() => void perform(() => decideWorkflow(facts.detail.workflow.id, { expected_revision: facts.detail.workflow.revision, expected_issue_revision: facts.lineage.issue.revision, decision_id: decision.id, resource_fingerprint: decision.resource_fingerprint, decision: "reject", rationale: acknowledgement.rationale }), decision.kind === "candidate-acceptance" ? facts.detail.workflow.id : undefined)}>Rechazar decisión exacta</button></div>
         </>}
       </div>
       {!TERMINAL.includes(facts.detail.workflow.status) && <div className="workflow-decision">
