@@ -14,6 +14,7 @@ import { readWorkflowDocument } from "../../../lib/state/workflows";
 import { mutateWorkflowDocument } from "../../../lib/state/workflows";
 import { updateTask } from "../../../lib/state/store";
 import { contextHash } from "../../../lib/context/assemble";
+import { assertTestingEvidenceBinding, evidenceHash, testingEvidenceStatus } from "../../../lib/context/testing-evidence";
 import { createIssueService } from "./issue-service";
 import { createWorkflowService, type WorkflowService } from "./workflow-service";
 import { createApp } from "./index";
@@ -101,6 +102,302 @@ async function start(app: ReturnType<typeof createApp>, input: unknown = request
   const result = await post(app, "/api/workflows/start", { request: input, preview_fingerprint: preview.fingerprint, approval_id: "synthetic-human-root", confirm: true }); expect(result.status).toBe(201);
   return { input, preview, result: await result.json() };
 }
+
+describe("T3 normalizeLabel offline pilot", () => {
+  const sourcePath = "src/normalize-label.mjs";
+  const testPath = "test/normalize-label.test.mjs";
+  const verifier = `node --test ${testPath}`;
+  const decisionPath = "docs/decisions/0001-labels.md";
+  const selectionPath = ".agents/cold-start/budget-manifest.yaml";
+  const criteria = ["Reject empty and whitespace-only strings", "Return the trimmed value for a padded nonempty string"];
+  const budget = { max_tasks: 2, max_attempts: 2, max_runtime_ms: 120_000, max_total_tokens: 10_000 };
+  const implementation = `export function normalizeLabel(value) {
+  const label = value.trim();
+  if (!label) throw new RangeError("Label must not be blank");
+  return label;
+}
+`;
+  const tests = `import assert from "node:assert/strict";
+import { test } from "node:test";
+import { normalizeLabel } from "../src/normalize-label.mjs";
+
+test("${criteria[0]}", () => {
+  for (const input of ["", " \\t\\n"]) assert.throws(() => normalizeLabel(input), RangeError);
+});
+test("${criteria[1]}", () => {
+  assert.equal(normalizeLabel("  Desk  "), "Desk");
+});
+`;
+
+  it.each(["stale-preview", "no-diff", "failed-verifier", "changed-candidate", "accepted"] as const)("checks %s with an isolated WorkIssue", async (scenario) => {
+    const startedAt = performance.now();
+    const repo = join(root, "projects/alpha");
+    const projectRegistry = join(root, "registry/projects.yml");
+    writeFileSync(projectRegistry, readFileSync(projectRegistry, "utf8").replace("node verify.mjs", verifier));
+    const mandatory = ["AGENTS.md", ".agents/policies/project.md", ".agents/orchestration/ROUTING.md"];
+    const harnessFiles = {
+      "AGENTS.md": "---\nrole: session-primer\n---\nRead the selected project policy and label decision.\n",
+      ".agents/policies/project.md": "# Project policy\nKeep the label function dependency-free and use the configured verifier.\n",
+      ".agents/orchestration/ROUTING.md": "# Routing\nThe architecture-implementation route includes the label decision.\n",
+      [selectionPath]: JSON.stringify({ version: 1, alwaysLoad: mandatory, loadMode: "full-skills", counting: "physical-lines-including-frontmatter",
+        overflowAction: "decompose-without-skipping-required-reads", budgetLines: 500, taskClasses: [{ name: "architecture-implementation", artifacts: [decisionPath] }] }),
+      [decisionPath]: `# Label normalization\n${criteria.map((criterion) => `- ${criterion}`).join("\n")}\n`,
+    };
+    const baselineSource = "export const normalizeLabel = (value) => value.trim();\n";
+    const files = { ...harnessFiles, [sourcePath]: baselineSource };
+    for (const [path, data] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo, path)), { recursive: true });
+      writeFileSync(join(repo, path), data);
+    }
+    const git = (...args: string[]) => execFileSync("git", managedGitArgs(["-C", repo, ...args], root), {
+      env: localGitEnvironment(), windowsHide: true, stdio: "pipe",
+    }).toString().trim();
+    git("init", "-b", "main");
+    git("config", "user.email", "fixture@example.invalid");
+    git("config", "user.name", "Synthetic fixture");
+    git("add", "-A");
+    git("commit", "-m", "synthetic normalizeLabel base");
+    const baseCommit = git("rev-parse", "HEAD");
+    const sourceIndex = git("write-tree");
+
+    const issues = createIssueService(root);
+    const expectedOutcome = "Reject blank labels and preserve normalization of valid labels";
+    const proposed = issues.create({ project_id: "alpha", title: "Normalize labels", expected_outcome: expectedOutcome, acceptance_criteria: criteria,
+      assigned_role_id: "backend-engineer", criticality: "low", classification_inputs: { affected_domains: ["labels"] },
+      plan: ["Update the normalization function", "Cover both criteria with the configured verifier"], next_action: "Review the exact verified candidate",
+      authorized_scope: { expected_outcome: expectedOutcome, acceptance_criteria: criteria, allowed_path_patterns: [sourcePath, testPath],
+        excluded_path_patterns: [], allowed_change_categories: ["implementation"], explicit_exclusions: ["Dependencies and project configuration"] } });
+    const issue = issues.authorize(proposed.id, proposed.revision, "synthetic-label-scope");
+    expect(issue.work_scale).toBe("trivial");
+    const documentedCriteria = readFileSync(join(repo, decisionPath), "utf8").split("\n").filter((line) => line.startsWith("- ")).map((line) => line.slice(2));
+    expect(issue.acceptance_criteria).toEqual(documentedCriteria);
+
+    let workflowId = "";
+    const executor: AgentExecutor = { run: vi.fn(async (input) => {
+      const document = readWorkflowDocument();
+      const owner = document.workflows[workflowId]!;
+      const stage = document.stages[owner.current_stage_id!]!;
+      expect(input.cwd).not.toBe(repo);
+      let structuredOutput: unknown;
+      if (stage.kind === "implementation") {
+        expect(input.mode).toBe("workspace-write-verify");
+        expect(input.verifyCommands).toEqual([verifier]);
+        if (scenario !== "no-diff") {
+          // The failing variant still has an in-scope diff and runs the real verifier.
+          writeFileSync(join(input.cwd, sourcePath), scenario === "failed-verifier" ? `${baselineSource}\n` : implementation);
+          mkdirSync(join(input.cwd, "test"), { recursive: true });
+          writeFileSync(join(input.cwd, testPath), tests);
+        }
+        structuredOutput = { status: "completed", summary: "Synthetic label writer", commands_run: [], tests_run: [], risks: [], blockers: [], next_steps: [], artifacts: [] };
+      } else {
+        expect(stage.kind).toBe("review");
+        expect(input.mode).toBe("read-only");
+        expect(input.verifyCommands).toEqual([]);
+        const candidate = owner.candidate!;
+        const facts = readIssueDocument();
+        const evidence = facts.issues[issue.id]!.evidence_ids.map((key) => facts.evidence[key]!).filter((entry) => entry.candidate_id === candidate.candidate_id);
+        const verification = evidence.find((entry) => entry.kind === "verification" && entry.status === "passed");
+        const diff = evidence.find((entry) => entry.kind === "diff");
+        expect(verification).toBeDefined();
+        expect(diff).toBeDefined();
+        expect(readFileSync(join(input.cwd, sourcePath), "utf8").replace(/\r\n/g, "\n")).toBe(implementation);
+        expect(readFileSync(join(input.cwd, testPath), "utf8").replace(/\r\n/g, "\n")).toBe(tests);
+        structuredOutput = { schema_version: 1, kind: "review", status: "completed", verdict: "approve", findings: [],
+          summary: "The candidate and its captured verifier cover both label criteria", evidence_ids: [diff!.id, verification!.id],
+          unresolved_questions: [], risks: [], recommended_next_action: "Review the same candidate for local acceptance", requested_decision: null };
+      }
+      return { finalText: "Synthetic output", structuredOutput, threadId: `synthetic-label-${stage.kind}`, turnId: `synthetic-label-${stage.kind}-turn`,
+        usage: { inputTokens: 2, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0, totalTokens: 3 } };
+    }) };
+
+    let controller = new WorkflowOrchestrator(root);
+    let worker = new TaskOrchestrator({ repoRoot: root, workflows: controller, executor, maxConcurrent: 1 });
+    let server: ReturnType<typeof serve> | undefined;
+    let base = "";
+    async function listen() {
+      const app = createApp(root, worker, undefined, undefined, { workflows: controller.service });
+      const current = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+      server = current;
+      if (!current.address()) await new Promise<void>((resolve, reject) => {
+        current.once("listening", resolve);
+        current.once("error", reject);
+      });
+      base = `http://127.0.0.1:${(current.address() as AddressInfo).port}`;
+    }
+    async function closeServer() {
+      if (!server) return;
+      const current = server;
+      server = undefined;
+      await new Promise<void>((resolve, reject) => current.close((error) => error ? reject(error) : resolve()));
+      expect(current.listening).toBe(false);
+    }
+    async function requestJson<T>(step: string, path: string, init: RequestInit = {}) {
+      const headers = new Headers(init.headers);
+      headers.set("Connection", "close");
+      let status: number | undefined;
+      try {
+        const response = await fetch(`${base}${path}`, { ...init, headers });
+        status = response.status;
+        return { status, body: await response.json() as T };
+      } catch (cause) {
+        const operation = status === undefined ? "sending request" : `reading HTTP ${status} body`;
+        throw new Error(`${scenario} / ${step}: ${init.method ?? "GET"} ${path} failed while ${operation}`, { cause });
+      }
+    }
+    async function send<T = unknown>(step: string, path: string, body: unknown) {
+      const session = await requestJson<{ token: string }>(step, "/api/session");
+      expect(session.status, `${step}: GET /api/session`).toBe(200);
+      return requestJson<T>(step, path, { method: "POST", headers: { "Content-Type": "application/json", "X-Surtec-Session": session.body.token }, body: JSON.stringify(body) });
+    }
+    const detail = async (step: string) => {
+      const response = await requestJson<ReturnType<WorkflowService["detail"]>>(step, `/api/workflows/${workflowId}`);
+      expect(response.status).toBe(200);
+      return response.body;
+    };
+    const runStage = async (kind: "implementation" | "review") => {
+      const before = readWorkflowDocument();
+      const stage = before.stages[before.workflows[workflowId]!.current_stage_id!]!;
+      expect(stage).toMatchObject({ kind, status: "queued" });
+      expect(await worker.runOnce()).toBe(1);
+      await vi.waitFor(() => {
+        expect(worker.activeCount).toBe(0);
+        expect(readTask(stage.task_id!)?.lifecycle).toBe("finished");
+      }, { timeout: 15_000 });
+      return readTask(stage.task_id!)!;
+    };
+    const assertSourceIntact = () => {
+      expect(git("rev-parse", "HEAD")).toBe(baseCommit);
+      expect(git("rev-parse", "refs/heads/main")).toBe(baseCommit);
+      expect(git("write-tree")).toBe(sourceIndex);
+      expect(git("status", "--porcelain")).toBe("");
+      expect(git("remote")).toBe("");
+    };
+
+    try {
+      await listen();
+      const input = { template_id: "trivial-change", template_version: 1, project_id: "alpha", issue_id: issue.id, expected_revision: issue.revision,
+        selected_agents: { "software-engineer": "backend-engineer", reviewer: "reality-checker" }, correction_enabled: false, budget };
+      const response = await send<ReturnType<WorkflowService["preview"]>>("preview", "/api/workflows/preview", input);
+      const preview = response.body;
+      expect(response.status, JSON.stringify(preview)).toBe(200);
+      expect(preview.allowed, preview.blocked_reasons.join("; ")).toBe(true);
+      expect(preview).toMatchObject({ budget, correction: { enabled: false } });
+      expect(preview.review_policy).toMatchObject({ effective_depth: "focused", qa_required: false });
+      expect(preview.plan.stages.map(({ kind }) => kind)).toEqual(["implementation", "review"]);
+      for (const { manifest } of preview.roles) {
+        expect(manifest).toMatchObject({ routing: { work_scale: "trivial" }, testing: { mode: "functional" } });
+        for (const [path, data] of Object.entries(harnessFiles)) {
+          expect(manifest.sources).toContainEqual(expect.objectContaining({ id: `project/${path}`, revision: contextHash(data) }));
+        }
+      }
+      expect(listTasks()).toEqual([]);
+      const start = { request: input, preview_fingerprint: preview.fingerprint, confirm: true, approval_id: "synthetic-label-workflow" };
+      if (scenario === "stale-preview") {
+        const before = readWorkflowDocument();
+        writeFileSync(join(repo, decisionPath), `${harnessFiles[decisionPath]}\nSource changed after preview.\n`);
+        const refused = await send("refuse stale preview", "/api/workflows/start", start);
+        expect(refused.status).toBe(409);
+        expect(readWorkflowDocument()).toEqual(before);
+        expect(listTasks()).toEqual([]);
+        expect(executor.run).not.toHaveBeenCalled();
+        return;
+      }
+
+      const admitted = await send<ReturnType<WorkflowService["start"]>>("start workflow", "/api/workflows/start", start);
+      const admittedBody = admitted.body;
+      expect(admitted.status, JSON.stringify(admittedBody)).toBe(201);
+      workflowId = admittedBody.workflow.id;
+      const writer = await runStage("implementation");
+      const written = await detail("read after implementation");
+      expect(writer.orchestration?.attempts).toBe(1);
+      assertSourceIntact();
+      if (scenario === "no-diff" || scenario === "failed-verifier") {
+        expect(written.stages.map(({ kind }) => kind)).toEqual(["implementation"]);
+        expect(written.review_receipts).toEqual([]);
+        expect(written.decisions.some(({ kind }) => kind === "candidate-acceptance")).toBe(false);
+        expect(written.workflow.status).not.toBe("completed");
+        expect(readIssueDocument().issues[issue.id]!.status).not.toBe("done");
+        const testing = writer.testing_evidence!;
+        expect(testing, "The writer must persist testing evidence after the simulated implementation").toBeDefined();
+        if (scenario === "no-diff") {
+          expect(written.workflow.candidate).toBeNull();
+          expect(testing.implementation).not.toBeNull();
+          expect(testing.observations).toEqual([]);
+          expect(testingEvidenceStatus(testing)).toBe("incomplete");
+        } else {
+          expect(testing.observations).toEqual([expect.objectContaining({ command_fingerprint: evidenceHash(verifier), exit_code: 1 })]);
+          expect(testingEvidenceStatus(testing)).toBe("failed");
+        }
+        expect(await worker.runOnce()).toBe(0);
+        expect(listTasks()).toHaveLength(1);
+        expect(executor.run).toHaveBeenCalledOnce();
+        return;
+      }
+
+      const candidate = written.workflow.candidate!;
+      const issueCandidate = readIssueDocument().candidates[candidate.candidate_id]!;
+      const testing = writer.testing_evidence!;
+      assertTestingEvidenceBinding(testing, writer, issueCandidate);
+      expect(testingEvidenceStatus(testing)).toBe("passed");
+      expect(candidate.changed_paths).toEqual([sourcePath, testPath]);
+      expect(candidate).toMatchObject({ base_revision: baseCommit, testing_evidence_fingerprint: testing.fingerprint });
+      expect(git("diff", "--name-only", baseCommit, candidate.candidate_revision).split(/\r?\n/)).toEqual([sourcePath, testPath]);
+      expect(git("diff", baseCommit, candidate.candidate_revision)).not.toBe("");
+      await runStage("review");
+      const ready = await detail("read after review");
+      expect(ready.workflow.status).toBe("waiting-human");
+      expect(ready.review_receipts).toHaveLength(1);
+      const receipt = ready.review_receipts[0]!;
+      expect(receipt).toMatchObject({ role_id: "reviewer", verdict: "approve", candidate });
+      const decision = ready.decisions.at(-1)!;
+      expect(decision).toMatchObject({ kind: "candidate-acceptance", status: "pending", candidate_id: candidate.candidate_id, review_receipt_ids: [receipt.id] });
+      const acceptance = { expected_revision: ready.workflow.revision, expected_issue_revision: decision.expected_issue_revision, decision_id: decision.id,
+        resource_fingerprint: decision.resource_fingerprint, decision: "approve", confirm: true, approval_id: "synthetic-label-acceptance",
+        rationale: "Both label criteria verified on the exact reviewed candidate", confirmed_criteria: criteria };
+      const candidateRefs = git("show-ref");
+      const candidateWorktrees = git("worktree", "list", "--porcelain");
+      if (scenario === "changed-candidate") {
+        const { worktree_path } = writer.envelope.metadata.run as { worktree_path: string };
+        writeFileSync(join(worktree_path, sourcePath), baselineSource);
+        const before = ["issues/issues.json", "workflows/workflows.json"].map((path) => readFileSync(join(state, path)));
+        const refused = await send("refuse changed candidate", `/api/workflows/${workflowId}/decision`, acceptance);
+        expect(refused.status).toBe(409);
+        expect(["issues/issues.json", "workflows/workflows.json"].map((path) => readFileSync(join(state, path)))).toEqual(before);
+      } else {
+        const result = await send<ReturnType<WorkflowService["detail"]>>("accept candidate", `/api/workflows/${workflowId}/decision`, acceptance);
+        expect(result.status).toBe(200);
+        const accepted = result.body;
+        expect(accepted.workflow.status).toBe("completed");
+        const acceptedIssue = readIssueDocument();
+        expect(acceptedIssue.issues[issue.id]!.status).toBe("done");
+        const acceptanceEvent = acceptedIssue.events.at(-1)!;
+        expect(acceptanceEvent).toMatchObject({ type: "candidate-accepted", payload: { candidate_id: candidate.candidate_id,
+          candidate_revision: candidate.candidate_revision, diff_fingerprint: candidate.diff_fingerprint, decision_id: decision.id, review_receipt_ids: [receipt.id] } });
+        await worker.stop();
+        await closeServer();
+        controller = new WorkflowOrchestrator(root);
+        worker = new TaskOrchestrator({ repoRoot: root, workflows: controller, executor, maxConcurrent: 1 });
+        controller.reconcile();
+        await listen();
+        expect(await detail("read after restart")).toEqual(accepted);
+        expect(readIssueDocument()).toEqual(acceptedIssue);
+        expect(accepted.workflow.counters).toMatchObject({ tasks: 2, attempts: 2, total_tokens: 6, accounting_complete: true });
+        console.info("T3_NORMALIZE_LABEL " + JSON.stringify({ outcome: "simulated", wall_ms: Math.round(performance.now() - startedAt),
+          active_ms: accepted.workflow.counters.runtime_ms, preview_context_utf8_bytes_by_role: Object.fromEntries(preview.roles.map(({ role_id, manifest }) => [role_id, manifest.total_bytes])),
+          attempts: accepted.workflow.counters.attempts, simulated_tokens: accepted.workflow.counters.total_tokens, simulated_owner_decisions: 3, rework: 0,
+          candidate_sha: candidate.candidate_revision, verification_receipt: testing.fingerprint, review_receipt: receipt.id, acceptance_event: acceptanceEvent.id }));
+      }
+      expect(await worker.runOnce()).toBe(0);
+      expect(executor.run).toHaveBeenCalledTimes(2);
+      expect(listTasks()).toHaveLength(2);
+      expect(git("show-ref")).toBe(candidateRefs);
+      expect(git("worktree", "list", "--porcelain")).toBe(candidateWorktrees);
+      assertSourceIntact();
+    } finally {
+      try { await worker.stop(); } finally { await closeServer(); }
+    }
+  }, 90_000);
+});
 
 describe("protected strict workflow API", () => {
   it("requires session/origin/fetch-site protection and bounded JSON before invoking service", async () => {

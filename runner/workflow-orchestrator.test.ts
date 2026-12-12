@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CodexExecutor } from "./codex-executor";
@@ -20,12 +21,13 @@ import { runTask } from "./run-task";
 import { createWorkflowService } from "../dashboard/src/server/workflow-service";
 import { createTask, createWorkflowTask, prepareTaskBudgetAdmission } from "../dashboard/src/server/dispatch";
 import { createContextService } from "../dashboard/src/server/context-service";
-import { createTestingEvidence, sealTestingEvidence } from "../lib/context/testing-evidence";
+import { createTestingEvidence, sealTestingEvidence, testingEvidenceStatus } from "../lib/context/testing-evidence";
 import { managedGitArgs } from "../lib/security/managed-git.mjs";
 import { localGitEnvironment } from "../lib/security/environment";
 import { createCorrectionProgressEmitter, type CorrectionProgressStage, type CorrectionProgressLane, type CorrectionProgressOperation, type CorrectionProgressEdge } from "../scripts/diagnostics/correction-progress";
 import type { Tracer } from "../lib/observability/tracing";
-import { createWorktree, commitAndDiff } from "./worktree";
+import { createWorktree, commitAndDiff, listManagedWorktrees, managedWorktreeIdentity } from "./worktree";
+import { rejectTask } from "../dashboard/src/server/review";
 import { captureVerification } from "./verify";
 import { mutateBudgetLedger, readBudgetLedger } from "../lib/state/budgets";
 import { commitTaskBudget, reserveTaskBudget } from "../lib/budgets/reservations";
@@ -851,7 +853,7 @@ const correctionBaseFiles = Object.freeze({
   "verify.mjs": "import {readFileSync} from 'node:fs'; process.exit(readFileSync('src/value.txt','utf8').includes('broken') ? 1 : 0)\n",
 });
 
-async function correctionFixture(options: { enabled?: boolean; findingPath?: string; repeatFinding?: boolean; protectedEdit?: boolean; failedVerification?: boolean; correctionTokenCap?: number; qaFinding?: boolean; rootTokenCap?: number; stopBeforeReview?: boolean; checkpointSetup?: boolean } = {}, progress?: CorrectionProgress) {
+async function correctionFixture(options: { enabled?: boolean; findingPath?: string; repeatFinding?: boolean; protectedEdit?: boolean; failedVerification?: boolean; correctionTokenCap?: number; qaFinding?: boolean; rootTokenCap?: number; stopBeforeReview?: boolean; checkpointSetup?: boolean; cleanReview?: boolean } = {}, progress?: CorrectionProgress) {
   let position: CorrectionPosition = { ordinal: 0, stage: "setup" }, advances = 0;
   const observe = <T,>(operation: CorrectionProgressOperation, action: () => T) => observeCorrection(progress, position, operation, action);
   const observeAsync = <T,>(operation: CorrectionProgressOperation, action: () => Promise<T>) => observeCorrectionAsync(progress, position, operation, action);
@@ -919,7 +921,7 @@ async function correctionFixture(options: { enabled?: boolean; findingPath?: str
       const facts = readIssueDocument(), evidence = facts.issues[issueId]!.evidence_ids.map((id) => facts.evidence[id]!)
         .find((entry) => entry.kind === "verification" && entry.status === "passed" && entry.candidate_id === owner.candidate!.candidate_id)!;
       expect(evidence).toBeDefined(); expect(input.mode).toBe("read-only"); expect(input.verifyCommands).toEqual([]);
-      const correct = (stage.kind === "review" && !options.qaFinding || stage.kind === "qa" && options.qaFinding) && (stage.ordinal <= 4 || options.repeatFinding);
+      const correct = !options.cleanReview && (stage.kind === "review" && !options.qaFinding || stage.kind === "qa" && options.qaFinding) && (stage.ordinal <= 4 || options.repeatFinding);
       const findings = correct ? [{ id: `finding-${stage.ordinal}`, severity: "blocking", summary: "Correct the exact bounded behavior", path: options.findingPath ?? "src/value.txt", evidence_ids: [evidence.id], scope_change_required: false }] : [];
       structuredOutput = { ...base, kind: stage.kind, evidence_ids: [evidence.id], verdict: correct ? "correction-required" : "approve", findings,
         ...(stage.kind === "qa" ? { criteria: facts.issues[issueId]!.acceptance_criteria.map((criterion) => ({ criterion, status: correct ? "contradictory" : "supported", evidence_ids: [evidence.id] })) } : {}) };
@@ -1119,5 +1121,280 @@ describe("T013 correction completion and exhausted-authority recovery", () => {
     const retained = restarted.service.detail(f.workflowId);
     expect(retained.workflow.candidate).toEqual(exhausted.workflow.candidate);
     expect(retained.review_receipts).toEqual(exhausted.review_receipts); expect(retained.accounting).toEqual(exhausted.accounting);
+  }, 90000);
+});
+
+describe("durable candidate acceptance recovery", () => {
+  it.each([
+    { scenario: "reconciles the exact acceptance once", mismatched: false, status: "completed", decisionStatus: "approved", events: ["decision-resolved", "completed"] },
+    { scenario: "blocks a mismatched retained acceptance", mismatched: true, status: "needs-decision", decisionStatus: "pending", events: ["recovery-required"] },
+  ])("$scenario after restart", async ({ mismatched, status, decisionStatus, events }) => {
+    const f = await correctionFixture({ enabled: false, cleanReview: true });
+    const ready = await f.advanceCheckpoint("qa");
+    const candidate = ready.workflow.candidate!;
+    const decision = ready.decisions.at(-1)!;
+    const issue = readIssueDocument().issues[issueId]!;
+    expect(ready.workflow.status).toBe("waiting-human");
+    expect(issue.status).toBe("ready-for-review");
+    expect(decision).toMatchObject({ kind: "candidate-acceptance", status: "pending", candidate_id: candidate.candidate_id });
+    expect(ready.review_receipts.map((receipt) => receipt.role_id)).toEqual(["reviewer", "qa-evaluator"]);
+
+    // Persist the first half of the normal decision before simulating a restart.
+    const approvalId = "synthetic-retained-acceptance";
+    const rationale = "Verified exact candidate and criteria";
+    const workflowPath = join(state, "workflows/workflows.json");
+    const issuePath = join(state, "issues/issues.json");
+    const workflowBytes = readFileSync(workflowPath);
+    createIssueService(root).acceptCandidate(issueId, {
+      expectedRevision: issue.revision, candidateId: candidate.candidate_id, fingerprint: candidate.diff_fingerprint,
+      approvalId, rationale, confirmedCriteria: issue.acceptance_criteria,
+    }, {
+      workflowId: f.workflowId, decisionId: decision.id, expectedRevision: ready.workflow.revision,
+      resourceFingerprint: decision.resource_fingerprint,
+    });
+    const accepted = readIssueDocument();
+    expect(accepted.issues[issueId]).toMatchObject({ status: "done", revision: issue.revision + 1 });
+    expect(accepted.events.at(-1)).toMatchObject({ type: "candidate-accepted", payload: {
+      approval_id: approvalId, workflow_id: f.workflowId, decision_id: decision.id, workflow_revision: ready.workflow.revision,
+      resource_fingerprint: decision.resource_fingerprint, candidate_id: candidate.candidate_id, review_receipt_ids: decision.review_receipt_ids,
+    } });
+    expect(readFileSync(workflowPath)).toEqual(workflowBytes);
+    await worker!.stop();
+    expect(readFileSync(workflowPath)).toEqual(workflowBytes);
+
+    if (mismatched) {
+      issueState.mutateIssueDocument((document) => {
+        // Alter exactly one binding while keeping the retained event schema valid.
+        document.events.at(-1)!.payload.resource_fingerprint = createHash("sha256").update(decision.resource_fingerprint).digest("hex");
+      });
+    }
+    const retainedIssueBytes = readFileSync(issuePath);
+    const before = readWorkflowDocument();
+    const tasks = listTasks();
+    const refs = f.git("show-ref");
+    const worktrees = f.git("worktree", "list", "--porcelain");
+    expect(f.git("remote")).toBe("");
+    expect(f.executor.run).toHaveBeenCalledTimes(4);
+
+    const restarted = new WorkflowOrchestrator(root);
+    worker = new TaskOrchestrator({ repoRoot: root, workflows: restarted, executor: f.executor, maxConcurrent: 1 });
+    restarted.reconcile();
+    const reconciled = readWorkflowDocument();
+    expect(reconciled.workflows[f.workflowId]).toMatchObject({
+      status, pending_decision_id: mismatched ? decision.id : null, candidate, counters: ready.workflow.counters,
+    });
+    expect(reconciled.decisions[decision.id]).toMatchObject({ status: decisionStatus });
+    if (mismatched) expect(reconciled.decisions[decision.id]).toEqual(before.decisions[decision.id]);
+    else expect(reconciled.decisions[decision.id]).toMatchObject({ approval_id: approvalId, rationale, decided_by: "human" });
+    expect(reconciled.events.slice(0, before.events.length)).toEqual(before.events);
+    expect(reconciled.events.slice(before.events.length).map((event) => event.type)).toEqual(events);
+    expect(reconciled.review_receipts).toEqual(before.review_receipts);
+    expect(reconciled.accounting).toEqual(before.accounting);
+
+    const reconciledBytes = readFileSync(workflowPath);
+    restarted.reconcile();
+    new WorkflowOrchestrator(root).reconcile();
+    expect(await worker.runOnce()).toBe(0);
+    expect(readFileSync(workflowPath)).toEqual(reconciledBytes);
+    expect(readFileSync(issuePath)).toEqual(retainedIssueBytes);
+    expect(listTasks()).toEqual(tasks);
+    expect(f.executor.run).toHaveBeenCalledTimes(4);
+    expect(f.git("show-ref")).toBe(refs);
+    expect(f.git("worktree", "list", "--porcelain")).toBe(worktrees);
+    expect(f.git("remote")).toBe("");
+  }, 90000);
+});
+
+describe("Windows managed worktree qualification", () => {
+  function setup() {
+    const caseRoot = realpathSync.native(root);
+    const repo = join(root, "projects/alpha");
+    expect(dirname(caseRoot)).toBe(realpathSync.native(tmpdir()));
+    expect(lstatSync(root).isSymbolicLink()).toBe(false);
+    if (process.platform === "win32") expect(repo).toContain(" ");
+    const identity = lstatSync(root);
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", managedGitArgs([
+      "--no-optional-locks", "-C", cwd, "-c", "core.autocrlf=false", "-c", "commit.gpgSign=false", ...args,
+    ], root), { env: localGitEnvironment(), windowsHide: true, stdio: "pipe", encoding: "utf8" }).trim();
+    mkdirSync(join(repo, "src"));
+    writeFileSync(join(repo, "src/value.txt"), "baseline\n");
+    writeFileSync(join(repo, "verify.mjs"), "import { readFileSync } from 'node:fs';\nprocess.exit(/^candidate [AB]$/.test(readFileSync('src/value.txt','utf8').trim()) ? 0 : 1);\n");
+    for (const path of ["staged.txt", "unstaged.txt"]) writeFileSync(join(repo, path), "original\n");
+    git(repo, "init", "--template=", "-b", "master");
+    git(repo, "config", "user.name", "Synthetic Worktree");
+    git(repo, "config", "user.email", "fixture@example.invalid");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "Synthetic isolation baseline");
+    const base = git(repo, "rev-parse", "HEAD");
+    expect(git(repo, "remote")).toBe("");
+    writeFileSync(join(repo, "staged.txt"), "staged sentinel\n");
+    git(repo, "add", "--", "staged.txt");
+    for (const path of ["unstaged.txt", "untracked.txt"]) writeFileSync(join(repo, path), path + " sentinel\n");
+    const observeSource = () => ({
+      head: git(repo, "rev-parse", "HEAD"),
+      branch: git(repo, "symbolic-ref", "HEAD"),
+      protectedRef: git(repo, "rev-parse", "refs/heads/master"),
+      status: git(repo, "status", "--porcelain=v1", "--untracked-files=all"),
+      bytes: [".git/index", "src/value.txt", "verify.mjs", "AGENTS.md", "staged.txt", "unstaged.txt", "untracked.txt"]
+        .map((path) => readFileSync(join(repo, path))),
+    });
+    const original = observeSource();
+    expect(original).toMatchObject({ head: base, branch: "refs/heads/master", protectedRef: base });
+    expect(original.status.split(/\r?\n/)).toEqual(["M  staged.txt", " M unstaged.txt", "?? untracked.txt"]);
+    const assertSource = () => {
+      expect(realpathSync.native(root)).toBe(caseRoot);
+      expect(lstatSync(root)).toMatchObject({ dev: identity.dev, ino: identity.ino });
+      expect(observeSource()).toEqual(original);
+    };
+    const controller = new WorkflowOrchestrator(root);
+    const issues = createIssueService(root);
+    function queue() {
+      const proposed = issues.create({
+        project_id: "alpha", title: "Synthetic worktree isolation", expected_outcome: "Change the owned fixture value",
+        acceptance_criteria: ["Only the managed candidate contains its value"], assigned_role_id: "backend-engineer", plan: ["Edit the fixture value"],
+        authorized_scope: {
+          expected_outcome: "Change the owned fixture value", acceptance_criteria: ["Only the managed candidate contains its value"],
+          allowed_path_patterns: ["src/**"], excluded_path_patterns: [], allowed_change_categories: ["documentation"], explicit_exclusions: [],
+        },
+      });
+      const issue = issues.authorize(proposed.id, proposed.revision, "synthetic-isolation-scope");
+      const request = {
+        template_id: "trivial-change", template_version: 1, project_id: "alpha", issue_id: issue.id, expected_revision: issue.revision,
+        selected_agents: { "software-engineer": roles["software-engineer"], reviewer: roles.reviewer },
+      };
+      const preview = controller.service.preview(request);
+      expect(preview.allowed, preview.blocked_reasons.join("; ")).toBe(true);
+      const started = controller.service.start({ request, preview_fingerprint: preview.fingerprint, confirm: true, approval_id: "synthetic-isolation-root" });
+      const taskId = started.stages[0]!.task_id!;
+      return { taskId, workflowId: started.workflow.id, ...managedWorktreeIdentity(repo, taskId, roles["software-engineer"]) };
+    }
+    function cancel(workflowId: string) {
+      const current = controller.service.detail(workflowId).workflow;
+      return controller.service.cancel(workflowId, { expected_revision: current.revision,
+        expected_issue_revision: issues.get(current.issue_id).issue.revision });
+    }
+    return { repo, git, base, assertSource, controller, queue, cancel };
+  }
+
+  function pauseWriter(signal: AbortSignal, takeRelease: (release: () => void) => void): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(Object.assign(new Error("Synthetic writer interrupted"), { name: "AbortError" }));
+      if (signal.aborted) { abort(); return; }
+      signal.addEventListener("abort", abort, { once: true });
+      takeRelease(() => { signal.removeEventListener("abort", abort); resolve(); });
+    });
+  }
+
+  it("keeps two same-project orders sequential and verifies independent Git candidates", async () => {
+    const f = setup();
+    const first = f.queue();
+    const second = f.queue();
+    let releaseFirst: (() => void) | undefined;
+    const executor: AgentExecutor = { run: vi.fn(async (input, _events, signal) => {
+      expect(input.mode).toMatch(/^workspace-write/);
+      const left = realpathSync.native(input.cwd) === realpathSync.native(first.worktreePath);
+      const value = left ? "candidate A" : "candidate B";
+      expect(input.verifyCommands).toContain("node verify.mjs");
+      expect(readFileSync(join(input.cwd, "src/value.txt"), "utf8").trim()).toBe("baseline");
+      writeFileSync(join(input.cwd, "src/value.txt"), value + "\n");
+      if (left) await pauseWriter(signal, (release) => { releaseFirst = release; });
+      return {
+        finalText: "", threadId: "synthetic-thread-" + value, turnId: "synthetic-turn-" + value,
+        structuredOutput: { status: "completed", summary: value, commands_run: [], tests_run: [], risks: [], blockers: [], next_steps: [], artifacts: [] },
+        usage: { inputTokens: 2, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0, totalTokens: 3 },
+      };
+    }) };
+    worker = new TaskOrchestrator({ repoRoot: root, workflows: f.controller, executor, maxConcurrent: 2 });
+    expect(await worker.runOnce()).toBe(1);
+    await vi.waitFor(() => expect(releaseFirst).toBeDefined(), { timeout: 15000 });
+    const firstLease = readTask(first.taskId)!.orchestration!.lease!;
+    expect(firstLease.worker_id).toBe(worker.workerId);
+    expect(await worker.runOnce()).toBe(0);
+    expect(readTask(second.taskId)).toMatchObject({ lifecycle: "queued", orchestration: { attempts: 0, lease: null } });
+    expect(existsSync(second.worktreePath)).toBe(false);
+    expect(listManagedWorktrees(f.repo).map(({ branch }) => branch)).toEqual([first.branch]);
+    expect(executor.run).toHaveBeenCalledOnce();
+    f.assertSource();
+
+    const candidateFor = async (order: typeof first, value: string) => {
+      let terminal: ReturnType<typeof readTask>;
+      await vi.waitFor(() => {
+        expect(worker!.activeCount).toBe(0);
+        terminal = readTask(order.taskId);
+        expect(terminal).toMatchObject({ lifecycle: "finished", outcome: "completed", orchestration: { lease: null, attempts: 1 } });
+      }, { timeout: 15000 });
+      const candidate = f.controller.service.detail(order.workflowId).workflow.candidate!;
+      const receipt = terminal!.testing_evidence!;
+      expect(candidate).toMatchObject({ task_id: order.taskId, base_revision: f.base, changed_paths: ["src/value.txt"] });
+      expect(receipt).toMatchObject({ task_id: order.taskId, execution_id: candidate.execution_id, fingerprint: candidate.testing_evidence_fingerprint,
+        candidate: { id: candidate.candidate_id, base_revision: f.base, candidate_revision: candidate.candidate_revision },
+        observations: [{ outcome: "passed", exit_code: 0, revision: candidate.candidate_revision }] });
+      expect(testingEvidenceStatus(receipt)).toBe("passed");
+      expect(f.git(order.worktreePath, "symbolic-ref", "HEAD")).toBe("refs/heads/" + order.branch);
+      expect(f.git(order.worktreePath, "rev-parse", "HEAD^")).toBe(f.base);
+      expect(f.git(order.worktreePath, "rev-parse", "HEAD")).toBe(candidate.candidate_revision);
+      expect(f.git(order.worktreePath, "diff", "--name-only", f.base, candidate.candidate_revision)).toBe("src/value.txt");
+      expect(f.git(order.worktreePath, "show", "HEAD:src/value.txt")).toBe(value);
+      return candidate;
+    };
+
+    releaseFirst!();
+    const left = await candidateFor(first, "candidate A");
+    expect(left.execution_id).toBe(firstLease.run_id);
+    f.assertSource();
+    expect(() => rejectTask(first.taskId, root)).toThrow(/workflow|retains/i);
+    f.cancel(first.workflowId); // Remove the first order's pending review from the queue; retain its candidate for W4.
+    f.controller.reconcile();
+    expect(f.controller.service.detail(first.workflowId).workflow.status).toBe("cancelled");
+    expect(existsSync(first.worktreePath)).toBe(true);
+    expect(await worker.runOnce()).toBe(1);
+    const right = await candidateFor(second, "candidate B");
+    expect(second.branch).not.toBe(first.branch);
+    expect(executor.run).toHaveBeenCalledTimes(2);
+    expect(realpathSync.native(vi.mocked(executor.run).mock.calls[1]![0].cwd)).toBe(realpathSync.native(second.worktreePath));
+    expect(right.candidate_revision).not.toBe(left.candidate_revision);
+    expect(right.execution_id).not.toBe(left.execution_id);
+    expect(f.git(first.worktreePath, "show", "HEAD:src/value.txt")).toBe("candidate A");
+    f.assertSource();
+
+    expect(rejectTask(first.taskId, root)).toMatchObject({ status: "rejected", cleanup_completed: true });
+    expect(existsSync(first.worktreePath)).toBe(false);
+    expect(f.git(f.repo, "branch", "--list", first.branch)).toBe("");
+    expect(listManagedWorktrees(f.repo).map(({ branch }) => branch)).toEqual([second.branch]);
+    expect(f.git(second.worktreePath, "rev-parse", "HEAD")).toBe(right.candidate_revision);
+    expect(readFileSync(join(second.worktreePath, "src/value.txt"), "utf8").trim()).toBe("candidate B");
+    f.assertSource();
+  }, 90000);
+
+  it("retains interrupted edits and registration without sealing or cleaning the candidate", async () => {
+    const f = setup();
+    const order = f.queue();
+    let waiting = false;
+    const executor: AgentExecutor = { run: vi.fn(async (input, _events, signal) => {
+      expect(realpathSync.native(input.cwd)).toBe(realpathSync.native(order.worktreePath));
+      writeFileSync(join(input.cwd, "src/value.txt"), "interrupted sentinel\n");
+      await pauseWriter(signal, () => { waiting = true; });
+      throw new Error("Synthetic cancellation was not observed");
+    }) };
+    worker = new TaskOrchestrator({ repoRoot: root, workflows: f.controller, executor, maxConcurrent: 2 });
+    expect(await worker.runOnce()).toBe(1);
+    await vi.waitFor(() => expect(waiting).toBe(true), { timeout: 15000 });
+    f.assertSource();
+    f.cancel(order.workflowId);
+    await vi.waitFor(() => {
+      expect(worker!.activeCount).toBe(0);
+      expect(readTask(order.taskId)).toMatchObject({ lifecycle: "finished", outcome: "cancelled", orchestration: { lease: null, attempts: 1 } });
+    }, { timeout: 15000 });
+    const task = readTask(order.taskId)!;
+    const stopped = f.controller.service.detail(order.workflowId);
+    expect(stopped.workflow).toMatchObject({ status: "cancelled", candidate: null });
+    expect(task.testing_evidence?.candidate ?? null).toBeNull();
+    expect(task.testing_evidence?.observations.some(({ outcome }) => outcome === "passed") ?? false).toBe(false);
+    expect(listManagedWorktrees(f.repo).map(({ branch }) => branch)).toEqual([order.branch]);
+    expect(f.git(order.worktreePath, "rev-parse", "HEAD")).toBe(f.base);
+    expect(readFileSync(join(order.worktreePath, "src/value.txt"), "utf8")).toBe("interrupted sentinel\n");
+    expect(await worker.runOnce()).toBe(0);
+    expect(executor.run).toHaveBeenCalledOnce();
+    f.assertSource();
   }, 90000);
 });

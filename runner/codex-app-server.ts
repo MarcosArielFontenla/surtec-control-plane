@@ -28,6 +28,7 @@ export interface AppServerProcess {
   stderr: Readable;
   kill(signal?: NodeJS.Signals | number): boolean;
   on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  on(event: "error", listener: (error: Error) => void): this;
 }
 
 interface PendingRequest {
@@ -55,7 +56,7 @@ function stringField(value: unknown, key: string): string | null {
   return isObject(value) && typeof value[key] === "string" ? value[key] : null;
 }
 
-function abortError(message = "agent turn interrupted"): Error {
+export function abortError(message = "agent turn interrupted"): Error {
   const error = new Error(message);
   error.name = "AbortError";
   return error;
@@ -170,6 +171,9 @@ export class CodexAppServerClient {
 
   constructor(private readonly process: AppServerProcess) {
     this.lines = createInterface({ input: process.stdout });
+    process.on("error", () => {
+      if (!this.closing) this.fail(new CodexProtocolError("Codex App Server process failed"));
+    });
     process.stdin.on("error", () => this.fail(new CodexProtocolError("Codex App Server stdin stream failed")));
     this.lines.on("line", (line) => this.handleLine(line));
     for (const [name, stream] of [["stdout", process.stdout], ["stderr", process.stderr]] as const) {
